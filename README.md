@@ -43,6 +43,32 @@ To sync only one service, omit both inputs belonging to the other service. For e
 
 When neither service is configured, the action exits successfully without reading the file or making a network request. Supplying only one of a service's API key and project ID is treated as a configuration error.
 
+## Excluding sections
+
+Wrap anything that should stay on GitHub only in `readme-sync` comments. GitHub does not render them, and the action removes the markers and everything between them before uploading:
+
+```markdown
+<!-- readme-sync:exclude -->
+## Building from source
+
+Only visible on GitHub.
+<!-- readme-sync:end -->
+```
+
+To exclude a section from one service only, name it:
+
+```markdown
+<!-- readme-sync:exclude modrinth -->
+[Download on Modrinth](https://modrinth.com/mod/example)
+<!-- readme-sync:end -->
+```
+
+The supported names are `modrinth` and `curseforge`. Without a name, the section is excluded from both.
+
+- Each marker must be on its own line, and sections cannot be nested.
+- Markers inside inline code or fenced code blocks are ignored.
+- Invalid or unclosed markers, or a README with no content left for a configured service, fail the action before anything is uploaded.
+
 ## Inputs
 
 | Input | Required | Description |

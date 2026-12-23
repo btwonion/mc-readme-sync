@@ -6,6 +6,14 @@ const path = require('node:path');
 const ACTION_NAME = 'mc-readme-sync';
 const MODRINTH_API = 'https://api.modrinth.com/v2';
 const CURSEFORGE_API = 'https://minecraft.curseforge.com/api';
+const PLATFORMS = ['curseforge', 'modrinth'];
+
+const MARKER_LINE = /^<!--\s*readme-sync:([\w-]+)((?:(?!-->).)*)-->$/i;
+const MARKER_ANYWHERE = /<!--\s*readme-sync\s*:/i;
+const INLINE_CODE = /(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)/g;
+// Fences may be nested in block quotes and list items.
+const FENCE_OPEN = /^(?:[\s>]|[-*+]\s|\d+[.)]\s)*(`{3,}(?=[^`]*$)|~{3,})/;
+const FENCE_CLOSE = /^[\s>]*(`{3,}|~{3,})\s*$/;
 
 function getInput(name, options = {}) {
   const key = `INPUT_${name.replace(/ /g, '_').toUpperCase()}`;
@@ -56,6 +64,97 @@ function isServiceConfigured(platform, apiKey, projectId) {
   }
 
   return Boolean(apiKey && projectId);
+}
+
+function parseMarker(line, location) {
+  const text = line.trim();
+  const match = MARKER_LINE.exec(text);
+
+  if (!match) {
+    if (MARKER_ANYWHERE.test(text.replace(INLINE_CODE, ''))) {
+      throw new Error(`${location}: malformed readme-sync marker; it must be a complete comment on its own line`);
+    }
+    return null;
+  }
+
+  const name = match[1].toLowerCase();
+  const args = match[2].toLowerCase().split(/[\s,]+/).filter(Boolean);
+
+  if (name === 'exclude') {
+    const unknown = args.find((arg) => !PLATFORMS.includes(arg));
+    if (unknown) {
+      throw new Error(`${location}: unknown platform "${unknown}"; expected ${PLATFORMS.join(' or ')}`);
+    }
+    return { name, platforms: args.length ? args : PLATFORMS };
+  }
+
+  if (name === 'end') {
+    if (args.length) {
+      throw new Error(`${location}: readme-sync:end does not accept arguments`);
+    }
+    return { name };
+  }
+
+  throw new Error(`${location}: unknown marker readme-sync:${name}`);
+}
+
+function filterReadme(content, platform, readmePath = 'README.md') {
+  const target = platform.toLowerCase();
+  const output = [];
+  let fence = null;
+  let section = null;
+  let afterMarker = false;
+
+  content.split(/(?<=\n)/).forEach((line, index) => {
+    const location = `${readmePath}:${index + 1}`;
+
+    if (fence) {
+      const close = FENCE_CLOSE.exec(line);
+      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) {
+        fence = null;
+      }
+    } else {
+      const marker = parseMarker(line, location);
+
+      if (marker?.name === 'exclude') {
+        if (section) {
+          throw new Error(`${location}: nested readme-sync:exclude; the section from line ${section.line} is still open`);
+        }
+        section = { line: index + 1, excluded: marker.platforms.includes(target) };
+        afterMarker = true;
+        return;
+      }
+
+      if (marker?.name === 'end') {
+        if (!section) {
+          throw new Error(`${location}: readme-sync:end without a matching readme-sync:exclude`);
+        }
+        section = null;
+        afterMarker = true;
+        return;
+      }
+
+      fence = FENCE_OPEN.exec(line)?.[1] ?? null;
+    }
+
+    if (section?.excluded) {
+      return;
+    }
+
+    // Avoid doubled blank lines where a marker or section was removed.
+    if (afterMarker && !line.trim() && !output.at(-1)?.trim()) {
+      return;
+    }
+
+    afterMarker = false;
+    output.push(line);
+  });
+
+  if (section) {
+    throw new Error(`${readmePath}:${section.line}: readme-sync:exclude is never closed with readme-sync:end`);
+  }
+
+  return output.join('');
 }
 
 async function responseError(platform, response) {
@@ -165,6 +264,17 @@ async function run({
     throw new Error(`${readmePath} is empty`);
   }
 
+  // Filter for every enabled platform first, so invalid markers prevent all uploads.
+  const describe = (platform) => {
+    const filtered = filterReadme(description, platform, readmePath);
+    if (!filtered.trim()) {
+      throw new Error(`${readmePath} has no content left for ${platform} after exclusions`);
+    }
+    return filtered;
+  };
+  const curseforgeDescription = curseforgeEnabled && describe('CurseForge');
+  const modrinthDescription = modrinthEnabled && describe('Modrinth');
+
   const operations = [];
 
   if (curseforgeEnabled) {
@@ -173,7 +283,7 @@ async function run({
       update: updateCurseForge({
         apiKey: curseforgeApiKey,
         projectId: curseforgeProjectId,
-        description,
+        description: curseforgeDescription,
         fetchImpl,
       }),
     });
@@ -185,7 +295,7 @@ async function run({
       update: updateModrinth({
         apiKey: modrinthApiKey,
         projectId: modrinthProjectId,
-        description,
+        description: modrinthDescription,
         repository: process.env.GITHUB_REPOSITORY,
         fetchImpl,
       }),
@@ -221,6 +331,7 @@ if (require.main === module) {
 module.exports = {
   CURSEFORGE_API,
   MODRINTH_API,
+  filterReadme,
   getInput,
   isServiceConfigured,
   resolveReadmePath,

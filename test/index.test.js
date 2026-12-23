@@ -6,6 +6,7 @@ const test = require('node:test');
 const {
   CURSEFORGE_API,
   MODRINTH_API,
+  filterReadme,
   isServiceConfigured,
   resolveReadmePath,
   run,
@@ -201,4 +202,109 @@ test('rejects a partial service configuration', () => {
     () => isServiceConfigured('CurseForge', '', '12345'),
     /curseforge-api-key is required/,
   );
+});
+
+test('leaves a README without markers untouched', () => {
+  const readme = '\n# Hello\r\n\r\n\r\n<!-- a comment -->\r\nText';
+  assert.equal(filterReadme(readme, 'Modrinth'), readme);
+});
+
+test('removes excluded sections, their markers, and doubled blank lines', () => {
+  const readme = '# Hello\n\n<!-- readme-sync:exclude -->\n## Building\n<!-- readme-sync:end -->\n\n## Features\n';
+  assert.equal(filterReadme(readme, 'Modrinth'), '# Hello\n\n## Features\n');
+  assert.equal(filterReadme(readme, 'CurseForge'), '# Hello\n\n## Features\n');
+  assert.equal(
+    filterReadme(readme.replaceAll('\n', '\r\n'), 'Modrinth'),
+    '# Hello\r\n\r\n## Features\r\n',
+  );
+});
+
+test('excludes a section only from the named platforms', () => {
+  const readme = 'A\n\n<!-- readme-sync:exclude modrinth -->\nB\n<!-- readme-sync:end -->\n\nC\n';
+  assert.equal(filterReadme(readme, 'Modrinth'), 'A\n\nC\n');
+  assert.equal(filterReadme(readme, 'CurseForge'), 'A\n\nB\n\nC\n');
+
+  const both = readme.replace('modrinth', 'Modrinth, CurseForge');
+  assert.equal(filterReadme(both, 'Modrinth'), 'A\n\nC\n');
+  assert.equal(filterReadme(both, 'CurseForge'), 'A\n\nC\n');
+});
+
+test('ignores markers inside code', () => {
+  const marker = '<!-- readme-sync:exclude -->';
+  for (const readme of [
+    `\`\`\`markdown\n${marker}\n\`\`\`\n`,
+    `~~~~\n~~~\n${marker}\n~~~~\n`,
+    `1. \`\`\`md\n   ${marker}\n   \`\`\`\n`,
+    `Use \`${marker}\` to start.\n`,
+  ]) {
+    assert.equal(filterReadme(readme, 'Modrinth'), readme);
+  }
+
+  // A fenced end marker does not close the section, and a fence in a list closes correctly.
+  assert.equal(
+    filterReadme(`${marker}\n\`\`\`\n<!-- readme-sync:end -->\n\`\`\`\nhidden\n<!-- readme-sync:end -->\nshown`, 'Modrinth'),
+    'shown',
+  );
+  assert.equal(
+    filterReadme(`- \`\`\`sh\n  x\n  \`\`\`\n${marker}\nhidden\n<!-- readme-sync:end -->\n`, 'Modrinth'),
+    '- ```sh\n  x\n  ```\n',
+  );
+});
+
+test('rejects invalid markers with their line number', () => {
+  const start = '<!-- readme-sync:exclude -->';
+  const end = '<!-- readme-sync:end -->';
+  for (const [readme, message] of [
+    [`A\n${start}\nB`, /docs\/PAGE\.md:2: .*never closed/],
+    [`A\n${end}`, /docs\/PAGE\.md:2: .*without a matching/],
+    [`${start}\n${start}\n${end}`, /docs\/PAGE\.md:2: nested.*line 1/],
+    [`<!-- readme-sync:exclude modrnth -->\n${end}`, /:1: unknown platform "modrnth"/],
+    [`<!-- readme-sync:exlude -->\n${end}`, /:1: unknown marker readme-sync:exlude/],
+    [`${start}\n<!-- readme-sync:end modrinth -->`, /:2: .*does not accept arguments/],
+    [`text ${start}\n${end}`, /:1: malformed/],
+    [`${start} hidden ${end}`, /:1: malformed/],
+    [`<!-- readme-sync: exclude -->\n${end}`, /:1: malformed/],
+  ]) {
+    assert.throws(() => filterReadme(readme, 'CurseForge', 'docs/PAGE.md'), message);
+  }
+});
+
+const bothServices = {
+  'modrinth-api-key': 'modrinth-secret',
+  'modrinth-project-id': 'example-project',
+  'curseforge-api-key': 'curse-secret',
+  'curseforge-project-id': '12345',
+};
+
+test('uploads a separately filtered README to each service', async () => {
+  const bodies = {};
+
+  await withInputs(bothServices, () => run({
+    emitCommand: () => {},
+    log: () => {},
+    readFile: async () => 'A\n<!-- readme-sync:exclude modrinth -->\nB\n<!-- readme-sync:end -->\n',
+    fetchImpl: successfulFetch((url, options) => {
+      if (url.startsWith(MODRINTH_API)) {
+        bodies.modrinth = JSON.parse(options.body).body;
+      } else {
+        bodies.curseforge = JSON.parse(options.body.get('metadata')).description;
+      }
+    }),
+  }));
+
+  assert.deepEqual(bodies, { modrinth: 'A\n', curseforge: 'A\nB\n' });
+});
+
+test('uploads nothing when markers are invalid or a platform has no content left', async () => {
+  for (const [readme, message] of [
+    ['A\n<!-- readme-sync:exclude -->\nB', /never closed/],
+    ['<!-- readme-sync:exclude modrinth -->\nA\n<!-- readme-sync:end -->\n', /no content left for Modrinth/],
+  ]) {
+    await withInputs(bothServices, () => assert.rejects(run({
+      emitCommand: () => {},
+      log: () => {},
+      readFile: async () => readme,
+      fetchImpl: () => assert.fail('fetch should not be called'),
+    }), message));
+  }
 });
